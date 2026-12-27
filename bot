@@ -1,0 +1,1875 @@
+"""
+Telegram-бот «Слот-джекпот» для групп на aiogram 3.
+
+Как играет:
+1. Игрок отправляет в группе эмодзи-бросок 🎰.
+2. Если выпало 777 (value == 64), бот отвечает на сообщение и показывает
+   сетку 5x5 из кнопок-подарков.
+3. Открыть ровно одну ячейку может только автор джекпота.
+4. После выбора бот редактирует сообщение и тегает победителя и выдающего призы.
+
+Запуск: python bot.py
+Переменные окружения: BOT_TOKEN (обязательно), PORT (Render задаёт сам).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import os
+import random
+import secrets
+import sys
+import time
+from contextlib import suppress
+from dataclasses import dataclass, field
+
+from aiogram import Bot, Dispatcher, F, Router
+
+
+
+
+
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatType, ContentType, ParseMode
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+    User,
+)
+from aiohttp import web
+
+
+# ============================================================================
+#                              НАСТРОЙКИ
+# ============================================================================
+
+# Токен бота берётся из переменной окружения BOT_TOKEN.
+# На Render она задаётся в разделе Environment, локально — в переменных среды.
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+
+# Ник того, кто выдаёт призы (БЕЗ символа @).
+PRIZE_ADMIN_USERNAME = "Tlmoxa01"
+
+# Символ и значение джекпота для эмодзи-броска Telegram.
+# Для 🎰 значение 64 — это 777.
+SLOT_EMOJI = "🎰"
+JACKPOT_VALUE = 64
+
+# Размер сетки и внешний вид закрытых ячеек.
+GRID_SIZE = 5
+CELLS_COUNT = GRID_SIZE * GRID_SIZE
+CELL_BUTTON_TEXT = "🎁"
+
+# Сколько живёт игра в памяти. После этого кнопки считаются устаревшими.
+# Перезапуск бота тоже очищает игры (они хранятся в оперативной памяти).
+GAME_TTL_SECONDS = 24 * 60 * 60          # 24 часа
+CLEANUP_INTERVAL_SECONDS = 10 * 60       # проверка устаревших игр раз в 10 минут
+
+# ---------------------------------------------------------------------------
+# Призы. Чтобы поменять приз, измените emoji/title в PRIZES.
+# Чтобы поменять количество призов, измените числа в PRIZE_COUNTS.
+# Сумма количеств должна быть равна 25 (GRID_SIZE * GRID_SIZE).
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Prize:
+    emoji: str
+    title: str
+
+
+PRIZES: dict[str, Prize] = {
+    "bear": Prize("🧸", "Мишка"),
+    "rose": Prize("🌹", "Роза"),
+    "bouquet": Prize("💐", "Букет"),
+    "nft": Prize("🖼️", "NFT"),
+}
+
+PRIZE_COUNTS: dict[str, int] = {
+    "bear": 19,
+    "rose": 4,
+    "bouquet": 1,
+    "nft": 1,
+}
+
+# ---------------------------------------------------------------------------
+# Тексты сообщений (HTML-разметка).
+# {winner}      — тег победителя (подставляется автоматически)
+# {grid}        — размер сетки (5)
+# {cell}        — номер открытой ячейки (1–25)
+# {prize}       — эмодзи и название приза
+# {admin}       — тег выдающего призы (@Tlmoxa01)
+# ---------------------------------------------------------------------------
+
+JACKPOT_TEXT = (
+    "🎰 <b>ДЖЕКПОТ, ПОЗДРАВЛЯЮ</b> 🎉\n\n"
+    "👤 {winner}, ты выбил <b>777</b>!\n\n"
+    "<blockquote>🎁 Перед тобой сетка <b>{grid}×{grid}</b>. "
+    "Открой <b>одну</b> ячейку — приз уже внутри.</blockquote>\n\n"
+    "<i>Право выбора есть только у победителя.</i>"
+)
+
+RESULT_TEXT = (
+    "🎉 <b>Ячейка открыта!</b>\n\n"
+    "🎰 <b>777</b> выбил(а) {winner}.\n"
+    "🎁 Ячейка №{cell}: <b>{prize}</b>\n\n"
+    "<blockquote>📦 Выдача приза: {admin}</blockquote>"
+)
+
+# Всплывающие предупреждения (alert) при нажатии кнопок.
+ALERT_STALE = (
+    "⌛ Игра устарела: бот перезапускался или время игры вышло. "
+    "Крути 🎰 заново!"
+)
+ALERT_NOT_OWNER = (
+    "⛔ Эта игра не твоя. Открыть ячейку может только тот, "
+    "кто выбил 777."
+)
+ALERT_ALREADY_OPENED = (
+    "✅ Ты уже открыл(а) свою ячейку. Приз выдаст @{admin}."
+)
+ALERT_UNAVAILABLE = (
+    "⌛ Эта кнопка больше не работает. Крути 🎰 заново!"
+)
+ALERT_BAD_BUTTON = "⚠️ Некорректная кнопка. Попробуй ещё раз."
+
+# ---------------------------------------------------------------------------
+# Технические константы (обычно менять не нужно).
+# ---------------------------------------------------------------------------
+
+CALLBACK_PREFIX = "pick"
+
+
+# ============================================================================
+#                         ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ============================================================================
+
+def _validate_settings() -> None:
+    """Ранняя проверка настроек, чтобы ошибка в призах не всплыла в игре."""
+    if not PRIZE_ADMIN_USERNAME.strip():
+        raise ValueError("PRIZE_ADMIN_USERNAME не может быть пустым")
+    unknown = [key for key in PRIZE_COUNTS if key not in PRIZES]
+    if unknown:
+        raise ValueError(f"В PRIZE_COUNTS есть неизвестные призы: {unknown}")
+    total = sum(PRIZE_COUNTS.values())
+    if total != CELLS_COUNT:
+        raise ValueError(
+            f"Сумма призов в PRIZE_COUNTS должна быть {CELLS_COUNT}, "
+            f"а сейчас {total}"
+        )
+
+
+_validate_settings()
+
+# Пул призов: например, 19 раз "bear", 4 раза "rose" и т.д.
+PRIZE_POOL: list[str] = [
+    prize_key
+    for prize_key, count in PRIZE_COUNTS.items()
+    for _ in range(count)
+]
+
+# Активные и завершённые игры: token -> Game.
+# Хранятся в памяти процесса, поэтому после перезапуска бота исчезают.
+games: dict[str, "Game"] = {}
+state_lock = asyncio.Lock()
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Game:
+    token: str
+    chat_id: int
+    message_id: int
+    owner_id: int
+    owner_name: str
+    layout: list[Prize]
+    opened: bool = False
+    created_at: float = field(default_factory=time.time)
+
+
+def escape_html_text(value: str) -> str:
+    """Экранирует &, < и > для текста внутри HTML-тегов Telegram.
+
+    quote=False важен: иначе апостроф превращается в числовую сущность
+    &#x27;, которую Telegram не поддерживает в HTML-разметке.
+    """
+    return html.escape(value, quote=False)
+
+
+def mention_user(user_id: int, display_name: str) -> str:
+    """HTML-тег пользователя, который работает и без @username."""
+    safe_name = escape_html_text(display_name.strip()) or f"Игрок {user_id}"
+    return f'<a href="tg://user?id={user_id}">{safe_name}</a>'
+
+
+ADMIN_MENTION = (
+    f'<a href="https://t.me/{escape_html_text(PRIZE_ADMIN_USERNAME)}">'
+    f'@{escape_html_text(PRIZE_ADMIN_USERNAME)}</a>'
+)
+
+
+def get_display_name(user: User) -> str:
+    name = " ".join(part for part in (user.first_name, user.last_name) if part)
+    return name.strip() or f"Игрок {user.id}"
+
+
+def is_forwarded(message: Message) -> bool:
+    """Пересланные сообщения (в т.ч. пересланные броски/стикеры) игнорируем."""
+    return any(
+        getattr(message, attr, None) is not None
+        for attr in (
+            "forward_origin",
+            "forward_date",
+            "forward_from",
+            "forward_from_chat",
+            "forward_sender_name",
+        )
+    )
+
+
+def generate_token() -> str:
+    """Короткий случайный токен игры для callback_data (лимит — 64 байта)."""
+    while True:
+        token = secrets.token_urlsafe(6)
+        if token not in games:
+            return token
+
+
+def build_keyboard(token: str) -> InlineKeyboardMarkup:
+    """Сетка 5x5: 25 одинаковых закрытых ячеек."""
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=CELL_BUTTON_TEXT,
+                callback_data=f"{CALLBACK_PREFIX}:{token}:{index}",
+            )
+            for index in range(row_start, row_start + GRID_SIZE)
+        ]
+        for row_start in range(0, CELLS_COUNT, GRID_SIZE)
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def parse_callback(data: str | None) -> tuple[str, int] | None:
+    """Разбирает callback_data вида 'pick:<token>:<номер ячейки>'."""
+    if not data:
+        return None
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != CALLBACK_PREFIX:
+        return None
+    token, index_raw = parts[1], parts[2]
+    if not token:
+        return None
+    try:
+        index = int(index_raw)
+    except ValueError:
+        return None
+    if not 0 <= index < CELLS_COUNT:
+        return None
+    return token, index
+
+
+def no_link_preview() -> LinkPreviewOptions:
+    return LinkPreviewOptions(is_disabled=True)
+
+
+# ============================================================================
+#                                  ХЕНДЛЕРЫ
+# ============================================================================
+
+router = Router(name="slot_jackpot")
+
+# Бот работает только в группах и супергруппах. В личке и каналах — молчит.
+router.message.filter(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+
+
+@router.message(F.content_type == ContentType.DICE)
+async def on_dice(message: Message) -> None:
+    """Реагируем только на джекпот 777 в эмодзи 🎰."""
+    # Дополнительная страховка на случай изменения фильтров роутера.
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+
+    # Пересланные сообщения игнорируем.
+    if is_forwarded(message):
+        return
+
+    dice = message.dice
+    if dice is None or dice.emoji != SLOT_EMOJI or dice.value != JACKPOT_VALUE:
+        # Любые другие комбинации (и другие кубики) игнорируются.
+        return
+
+    user = message.from_user
+    if user is None or user.is_bot:
+        return
+
+    owner_name = get_display_name(user)
+
+    # Держим блокировку на время отправки ответа: так игра гарантированно
+    # окажется в словаре раньше, чем кто-либо успеет нажать на кнопку.
+    async with state_lock:
+        token = generate_token()
+
+        layout = [PRIZES[prize_key] for prize_key in PRIZE_POOL]
+        random.shuffle(layout)  # новая раскладка для каждого джекпота
+
+        keyboard = build_keyboard(token)
+        text = JACKPOT_TEXT.format(
+            winner=mention_user(user.id, owner_name),
+            grid=GRID_SIZE,
+        )
+
+        sent = await message.reply(
+            text,
+            reply_markup=keyboard,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=no_link_preview(),
+        )
+
+        games[token] = Game(
+            token=token,
+            chat_id=message.chat.id,
+            message_id=sent.message_id,
+            owner_id=user.id,
+            owner_name=owner_name,
+            layout=layout,
+        )
+
+    logger.info(
+        "Джекпот 777: chat_id=%s, user_id=%s, game_message_id=%s",
+        message.chat.id,
+        user.id,
+        sent.message_id,
+    )
+
+
+@router.callback_query(F.data.startswith(f"{CALLBACK_PREFIX}:"))
+async def on_cell_pick(callback: CallbackQuery, bot: Bot) -> None:
+    """Открытие ячейки: только автором джекпота и только один раз."""
+    parsed = parse_callback(callback.data)
+    if parsed is None:
+        await callback.answer(ALERT_BAD_BUTTON, show_alert=True)
+        return
+
+    token, index = parsed
+    alert: str | None = None
+    result_text: str | None = None
+    prize: Prize | None = None
+    target_chat_id = 0
+    target_message_id = 0
+
+    async with state_lock:
+        game = games.get(token)
+
+        if game is None:
+            # Игры нет в памяти: бот перезапускался или истёк TTL.
+            alert = ALERT_STALE
+        else:
+            callback_message = callback.message
+            is_original_message = (
+                callback_message is not None
+                and callback_message.chat.id == game.chat_id
+                and callback_message.message_id == game.message_id
+            )
+
+            if not is_original_message:
+                # Например, кто-то переслал сообщение с кнопками в другой чат.
+                alert = ALERT_UNAVAILABLE
+            elif callback.from_user.id != game.owner_id:
+                alert = ALERT_NOT_OWNER
+            elif game.opened:
+                alert = ALERT_ALREADY_OPENED.format(admin=PRIZE_ADMIN_USERNAME)
+            else:
+                # Фиксируем выбор сразу, чтобы два быстрых нажатия не открыли
+                # две ячейки (второе получит предупреждение выше).
+                game.opened = True
+                prize = game.layout[index]
+                target_chat_id = game.chat_id
+                target_message_id = game.message_id
+                result_text = RESULT_TEXT.format(
+                    winner=mention_user(game.owner_id, game.owner_name),
+                    cell=index + 1,
+                    prize=f"{prize.emoji} {escape_html_text(prize.title)}",
+                    admin=ADMIN_MENTION,
+                )
+
+    if alert is not None:
+        await callback.answer(alert, show_alert=True)
+        return
+
+    # prize и result_text гарантированно заполнены в ветке успешного выбора.
+    assert prize is not None and result_text is not None
+
+    logger.info(
+        "Ячейка открыта: chat_id=%s, owner_id=%s, cell=%s, prize=%s",
+        target_chat_id,
+        callback.from_user.id,
+        index + 1,
+        prize.title,
+    )
+
+    await callback.answer(
+        f"🎁 Ты открыл(а) ячейку №{index + 1}: {prize.emoji} {prize.title}!"
+    )
+
+    # Редактируем исходное сообщение и убираем клавиатуру.
+    # Пустая inline-клавиатура гарантированно удаляет старые кнопки.
+    try:
+        await bot.edit_message_text(
+            chat_id=target_chat_id,
+            message_id=target_message_id,
+            text=result_text,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=no_link_preview(),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+        )
+    except TelegramAPIError as exc:
+        # Например, сообщение удалили или у бота нет прав на редактирование.
+        logger.warning(
+            "Не удалось отредактировать сообщение chat_id=%s, message_id=%s: %s",
+            target_chat_id,
+            target_message_id,
+            exc,
+        )
+
+
+# ============================================================================
+#                    WEB-СЕРВЕР ДЛЯ HEALTH-CHECK И ОЧИСТКА ИГР
+# ============================================================================
+
+async def health(request: web.Request) -> web.Response:
+    """Эндпоинт для Render Health Check и UptimeRobot."""
+    return web.json_response({"status": "ok", "service": "slot-jackpot-bot"})
+
+
+async def start_health_server(port: int) -> web.AppRunner:
+    """Поднимает мини-сервер на 0.0.0.0:$PORT."""
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+
+    site = web.TCPSite(runner, host="0.0.0.0", port=port)
+    await site.start()
+
+    logger.info("Health-check сервер запущен на 0.0.0.0:%s", port)
+    return runner
+
+
+async def cleanup_games_loop() -> None:
+    """Периодически удаляет старые игры, чтобы память не росла бесконечно."""
+    while True:
+        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+        cutoff = time.time() - GAME_TTL_SECONDS
+
+        async with state_lock:
+            expired_tokens = [
+                token
+                for token, game in games.items()
+                if game.created_at < cutoff
+            ]
+            for token in expired_tokens:
+                games.pop(token, None)
+
+        if expired_tokens:
+            logger.info("Удалено устаревших игр: %s", len(expired_tokens))
+
+
+# ============================================================================
+#                                  ЗАПУСК
+# ============================================================================
+
+def configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+        stream=sys.stdout,
+        force=True,
+    )
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
+
+async def main() -> None:
+    configure_logging()
+
+    if not BOT_TOKEN:
+        logger.critical(
+            "Не задана переменная окружения BOT_TOKEN. "
+            "Добавьте её в Render → Environment (или в переменные среды локально)."
+        )
+        raise SystemExit(1)
+
+    try:
+        port = int(os.getenv("PORT", "8080"))
+    except ValueError:
+        logger.critical("Переменная PORT должна быть числом")
+        raise SystemExit(1)
+
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = Dispatcher()
+    dp.include_router(router)
+
+    runner: web.AppRunner | None = None
+    cleanup_task: asyncio.Task[None] | None = None
+
+    try:
+        # Сначала поднимаем HTTP-сервер, чтобы Render сразу видел открытый порт.
+        runner = await start_health_server(port)
+
+        cleanup_task = asyncio.create_task(
+            cleanup_games_loop(),
+            name="cleanup-games",
+        )
+
+        # На случай, если раньше был установлен webhook.
+        # Pending updates не сбрасываем: нажатия на старые кнопки после
+        # перезапуска должны получить alert «Игра устарела».
+        await bot.delete_webhook(drop_pending_updates=False)
+
+        logger.info("Бот запущен в режиме long polling")
+        await dp.start_polling(
+            bot,
+            allowed_updates=dp.resolve_used_update_types(),
+            handle_signals=True,
+        )
+    finally:
+        if cleanup_task is not None:
+            cleanup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleanup_task
+        if runner is not None:
+            await runner.cleanup()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+# 🎰 Слот-джекпот — Telegram-бот для групп (aiogram 3)
+
+Бот следит за эмодзи-броском **🎰** в группах. Если выпадает **777** (`value == 64`), бот:
+
+1. отвечает на сообщение победителя: **«ДЖЕКПОТ, ПОЗДРАВЛЯЮ»** и тегает его;
+2. прикрепляет сетку **5×5** из 25 inline-кнопок;
+3. случайно раскладывает призы: **19 🧸 мишек, 4 🌹 розы, 1 💐 букет, 1 🖼️ NFT**;
+4. разрешает открыть **ровно одну** ячейку **только автору джекпота** (остальным — всплывающее предупреждение);
+5. после выбора редактирует сообщение, указывает победителя и тегает его и **@Tlmoxa01** для выдачи приза.
+
+Другие комбинации и другие кубики игнорируются. Пересланные сообщения игнорируются. Бот работает только в группах и супергруппах, в личке молчит.
+
+---
+
+## 📁 Файлы проекта
+
+| Файл | Назначение |
+|---|---|
+| `bot.py` | Весь код бота: хендлеры, игры, health-check сервер |
+| `requirements.txt` | Зависимости: `aiogram` 3.x и `aiohttp` |
+| `README.md` | Эта инструкция |
+
+Токен **не хранится в файлах**. Он берётся из переменной окружения `BOT_TOKEN`.
+
+---
+
+## 🚀 Быстрый план
+
+1. Создать бота в **@BotFather**, сохранить токен и **отключить Privacy Mode**.
+2. Загрузить 3 файла в репозиторий **GitHub**.
+3. Создать **Render → Web Service (Free)** из репозитория, указав команды и `BOT_TOKEN`.
+4. Добавить бота в группу и проверить.
+5. Создать **HTTP-монитор в UptimeRobot** на `/health`, чтобы бесплатный Render не засыпал.
+
+---
+
+## 1. BotFather: создаём бота и отключаем Privacy Mode
+
+1. Откройте Telegram и найдите официального **@BotFather** (синяя галочка).
+2. Нажмите **Start** и отправьте команду:
+   ```
+   /newbot
+   ```
+3. BotFather попросит имя бота (отображается в профиле). Введите, например:
+   ```
+   Слот Джекпот
+   ```
+4. Затем попросит username. Он должен заканчиваться на `bot` и быть свободным, например:
+   ```
+   my_slot_jackpot_bot
+   ```
+   Если имя занято — придумайте другое.
+5. BotFather пришлёт токен вида:
+   ```
+   1234567890:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+   ```
+   **Скопируйте и сохраните его.** Никому не показывайте и не коммитьте в GitHub. Позже он понадобится для Render в переменной `BOT_TOKEN`.
+6. Отключите Privacy Mode, иначе бот не будет видеть броски кубика в группах:
+   - отправьте `/setprivacy`;
+   - выберите своего бота в списке;
+   - нажмите **Disable**.
+   - BotFather должен ответить: `Privacy mode is disabled for ...`.
+7. Проверьте, что бота вообще можно добавлять в группы (обычно включено по умолчанию):
+   - отправьте `/setjoingroups`;
+   - выберите бота;
+   - если написано `Disabled`, нажмите **Enable**.
+8. **Важно:** если бот уже был в группе до отключения Privacy Mode, удалите его из группы и добавьте заново — иначе настройка может не примениться к старому членству. Как альтернатива: сделать бота администратором группы (администраторы видят все сообщения даже при включённом Privacy Mode).
+9. Добавьте бота в нужную группу:
+   - откройте группу → название группы сверху → **Участники** (Members) → **Добавить участника** → найдите username бота → добавьте.
+   - Для супергрупп путь такой же: название группы → **Участники** → **Добавить**.
+10. Если группа с ограничениями: убедитесь, что боту не запрещено отправлять сообщения (и при необходимости — редактировать свои сообщения). Обычно в обычной группе ничего дополнительно выдавать не нужно.
+
+> Бот не будет отвечать в личных сообщениях — это сделано намеренно, он работает только в группах.
+
+---
+
+## 2. GitHub: загружаем файлы
+
+Нужны только `bot.py`, `requirements.txt`, `README.md`.
+
+### Вариант А — через сайт GitHub (проще, без git)
+
+1. Войдите на [github.com](https://github.com).
+2. Нажмите **+** справа сверху → **New repository**.
+3. Заполните:
+   - **Repository name**: `slot-jackpot-bot` (можно любое);
+   - **Public** или **Private** — оба подойдут для Render;
+   - **Add a README file**, **Add .gitignore**, **Choose a license** — **не отмечайте** (иначе при загрузке своих файлов будет конфликт).
+4. Нажмите **Create repository**.
+5. На странице пустого репозитория нажмите ссылку **uploading an existing file**.
+6. Перетащите в окно три файла: `bot.py`, `requirements.txt`, `README.md`.
+7. Внизу поле **Commit changes**: напишите, например, `Initial commit`, нажмите **Commit changes**.
+8. Убедитесь, что все три файла лежат **в корне репозитория**, а не во вложенной папке.
+
+### Вариант Б — через git из папки проекта
+
+Откройте терминал (PowerShell или cmd) в папке с `bot.py`, `requirements.txt`, `README.md`:
+
+```powershell
+git init
+git add bot.py requirements.txt README.md
+git commit -m "Initial commit: slot jackpot Telegram bot"
+git branch -M main
+git remote add origin https://github.com/ВАШ_ЛОГИН/slot-jackpot-bot.git
+git push -u origin main
+```
+
+Замените `ВАШ_ЛОГИН` и имя репозитория на свои. При первом push GitHub попросит войти (откроется браузер или Git Credential Manager). Если git ещё не настроен, предварительно выполните:
+
+```powershell
+git config --global user.name "Ваше Имя"
+git config --global user.email "ваш_email@example.com"
+```
+
+Если репозиторий уже был создан с README, используйте `git pull --rebase origin main` перед push или загрузите файлы через сайт.
+
+> ❗ Никогда не кладите токен в файлы репозитория (`.env`, `config.py` и т.п.). Токен задаётся только в Render → Environment.
+
+---
+
+## 3. Render: деплой Web Service (бесплатный)
+
+1. Зайдите на [render.com](https://render.com) и войдите через **GitHub** (Sign in with GitHub).
+2. На главной странице нажмите **+ New** → **Web Service**.
+   - Нужен именно **Web Service**, не Static Site, не Background Worker, не Blueprint.
+3. Подключите GitHub:
+   - нажмите **Connect GitHub** / **Configure account**;
+   - разрешите Render доступ к нужному репозиторию (All repositories или Only select repositories → выберите `slot-jackpot-bot`);
+   - нажмите **Install / Save** и вернитесь в Render;
+   - напротив репозитория нажмите **Connect**.
+4. Заполните настройки сервиса:
+
+| Поле Render | Что указать |
+|---|---|
+| **Name** | `slot-jackpot-bot` (любое уникальное, из него получится URL) |
+| **Region** | ближайший регион, например `Frankfurt (EU Central)` |
+| **Branch** | `main` |
+| **Root Directory** | оставить пустым |
+| **Runtime / Language** | `Python 3` |
+| **Build Command** | `pip install -r requirements.txt` |
+| **Start Command** | `python bot.py` |
+| **Instance Type** | `Free` |
+
+5. В разделе **Environment Variables** нажмите **Add Environment Variable** и добавьте:
+
+| Key | Value |
+|---|---|
+| `BOT_TOKEN` | токен из BotFather, например `1234567890:AAH...` |
+
+   Необязательно (если хотите зафиксировать версию Python):
+
+| Key | Value |
+|---|---|
+| `PYTHON_VERSION` | `3.12.8` |
+
+   Переменную `PORT` вручную добавлять **не нужно** — Render сам выдаёт её приложению, а `bot.py` её читает.
+
+6. Откройте **Advanced** (или прокрутите ниже) и в поле **Health Check Path** укажите:
+   ```
+   /health
+   ```
+   Это необязательно, но полезно: Render будет проверять, что мини-сервер отвечает.
+7. Убедитесь, что **Auto-Deploy** включён (Yes), чтобы изменения из GitHub применялись автоматически.
+8. Нажмите **Deploy Web Service** (или **Create Web Service**).
+9. Дождитесь окончания сборки. В логах (**Logs**) должны появиться строки примерно такого вида:
+   ```
+   Health-check сервер запущен на 0.0.0.0:10000
+   Бот запущен в режиме long polling
+   ```
+   Статус сервиса должен стать **Live**.
+10. Скопируйте публичный адрес сервиса — он показан вверху страницы, например:
+    ```
+    https://slot-jackpot-bot-xxxx.onrender.com
+    ```
+11. Проверьте health-check: откройте в браузере
+    ```
+    https://slot-jackpot-bot-xxxx.onrender.com/health
+    ```
+    Должен открыться ответ:
+    ```json
+    {"status": "ok", "service": "slot-jackpot-bot"}
+    ```
+    Если Render ещё «просыпается» после простоя, первый запрос может занять 30–60 секунд.
+
+### Проверка работы бота
+
+1. В группе (куда добавлен бот) отправьте эмодзи-бросок **🎰** (через панель эмодзи/стикеров; не обычный текст «🎰»).
+2. Другие комбинации бот не комментирует. Джекпот выпадает примерно в 1 случае из 64 — это не ошибка, просто крутите ещё.
+3. Когда выпадет 777, бот ответит на сообщение, тегнет вас и покажет сетку из 25 кнопок `🎁`.
+4. Нажмите **любую одну** кнопку:
+   - сообщение изменится: появится текст с победителем, призом и тегом `@Tlmoxa01`;
+   - кнопки исчезнут.
+5. Если кнопку нажмёт другой участник — он получит всплывающее предупреждение, а сообщение не изменится.
+6. Если перезапустить сервис (Render → **Manual Deploy** → **Restart service**) и нажать кнопку в старой игре, бот покажет alert «Игра устарела…».
+
+### Обновление кода и переменных
+
+- **Код:** изменили `bot.py` → закоммитили и сделали `git push` (или отредактировали файл прямо на GitHub → **Commit changes**) → Render сам пересоберёт сервис.
+- **Токен/переменные:** Render → ваш сервис → **Environment** → изменить значение → **Save Changes**. Сервис перезапустится.
+- **Ручной деплой/рестарт:** кнопка **Manual Deploy** → **Deploy latest commit** или **Restart service**.
+
+---
+
+## 4. UptimeRobot: не даём бесплатному Render засыпать
+
+Бесплатный Render-сервис засыпает примерно после 15 минут без входящих HTTP-запросов. Long polling aiogram входящим HTTP не считается, поэтому нужен внешний пинг.
+
+1. Зайдите на [uptimerobot.com](https://uptimerobot.com) и зарегистрируйтесь (есть бесплатный план) или войдите.
+2. В панели нажмите **+ Add New Monitor** (в некоторых версиях — **Create Monitor**).
+3. Заполните:
+   - **Monitor Type**: `HTTP(s)`;
+   - **Friendly Name**: `Slot Jackpot Bot`;
+   - **URL (or IP)**: `https://slot-jackpot-bot-xxxx.onrender.com/health`
+     (ваш адрес Render из шага 3.10, обязательно с `/health`);
+   - **Monitoring Interval**: `5 minutes` (на бесплатном плане обычно минимум 5 минут);
+   - **Alert Contacts To Notify**: отметьте свой email (можно добавить Telegram-контакт в настройках UptimeRobot).
+4. Нажмите **Create Monitor** / **Save**.
+5. Через несколько минут статус монитора должен стать **Up** (зелёный). UptimeRobot будет пинговать `/health` каждые 5 минут, и Render не будет уходить в сон из-за простоя.
+6. Проверить пинг вручную можно кнопкой **Test** / **Test Notification** у монитора либо просто открыв `/health` в браузере.
+
+Важно:
+
+- UptimeRobot должен пинговать **публичный HTTPS-адрес Render**, а не `localhost`.
+- Если UptimeRobot показывает **Down**, сначала откройте URL в браузере и проверьте **Logs** в Render.
+- Даже с UptimeRobot Render может периодически перезапускаться (обновления, сбои, лимиты). Игры хранятся в памяти, поэтому после перезапуска старые кнопки дают alert «Игра устарела» — это штатное поведение.
+- На бесплатном Render обычно даётся 750 часов инстанса в месяц; одного сервиса 24/7 это хватает. Не запускайте несколько бесплатных сервисов на одном аккаунте без запаса по часам.
+
+---
+
+## ⚙️ Что можно менять в коде
+
+Все основные настройки — в начале `bot.py`, в блоке **«НАСТРОЙКИ»**. После правок: `git add bot.py && git commit -m "..." && git push` (или правка на GitHub), Render задеплоит автоматически.
+
+### Ник выдающего призы
+
+```python
+PRIZE_ADMIN_USERNAME = "Tlmoxa01"
+```
+
+Указывается **без `@`**. Он автоматически подставляется:
+
+- в итоговое сообщение как тег `@Tlmoxa01` (ссылка `https://t.me/Tlmoxa01`);
+- в предупреждение «Приз выдаст @Tlmoxa01».
+
+### Призы и их количество
+
+```python
+PRIZES = {
+    "bear": Prize("🧸", "Мишка"),
+    "rose": Prize("🌹", "Роза"),
+    "bouquet": Prize("💐", "Букет"),
+    "nft": Prize("🖼️", "NFT"),
+}
+
+PRIZE_COUNTS = {
+    "bear": 19,
+    "rose": 4,
+    "bouquet": 1,
+    "nft": 1,
+}
+```
+
+- `PRIZES`: ключ → эмодзи и название приза. Можно менять эмодзи и подписи, добавлять новые ключи.
+- `PRIZE_COUNTS`: сколько копий каждого приза лежит в сетке. **Сумма должна быть ровно 25.** Если сумма другая, бот не запустится и напишет в логах ошибку `Сумма призов в PRIZE_COUNTS должна быть 25`.
+- Если меняете/добавляете ключ, он должен быть и в `PRIZES`, и в `PRIZE_COUNTS`.
+- Колода перемешивается заново для каждого джекпота.
+
+### Размер сетки и вид кнопок
+
+```python
+GRID_SIZE = 5
+CELL_BUTTON_TEXT = "🎁"
+```
+
+По умолчанию 5×5. Если меняете `GRID_SIZE`, сумма в `PRIZE_COUNTS` должна равняться `GRID_SIZE * GRID_SIZE`, а количество призов — помещаться в сетку.
+
+### Тексты сообщений
+
+```python
+JACKPOT_TEXT = ...
+RESULT_TEXT = ...
+```
+
+Доступные подстановки:
+
+| Подстановка | Что означает |
+|---|---|
+| `{winner}` | HTML-тег победителя (`<a href="tg://user?id=...">Имя</a>`) |
+| `{grid}` | размер сетки (5) |
+| `{cell}` | номер открытой ячейки (1–25) |
+| `{prize}` | эмодзи и название выпавшего приза |
+| `{admin}` | HTML-тег выдающего призы (`@Tlmoxa01`) |
+
+Можно использовать HTML-теги Telegram: `<b>жирный</b>`, `<i>курсив</i>`, `<u>подчёркнутый</u>`, `<blockquote>цитата</blockquote>`, `<code>код</code>`, `<a href="...">ссылка</a>`. Не удаляйте `{winner}` и `{admin}`, если хотите, чтобы бот тегал людей. Если добавляете фигурные скобки как обычный текст, удваивайте их: `{{` и `}}`.
+
+### Всплывающие предупреждения (alerts)
+
+```python
+ALERT_STALE = "⌛ Игра устарела: ..."
+ALERT_NOT_OWNER = "⛔ Эта игра не твоя. ..."
+ALERT_ALREADY_OPENED = "✅ Ты уже открыл(а) свою ячейку. Приз выдаст @{admin}."
+ALERT_UNAVAILABLE = "⌛ Эта кнопка больше не работает. ..."
+ALERT_BAD_BUTTON = "⚠️ Некорректная кнопка. ..."
+```
+
+В `ALERT_ALREADY_OPENED` подстановка `{admin}` автоматически заменяется на ник из `PRIZE_ADMIN_USERNAME` (без `@`). В остальных текстах можно писать что угодно.
+
+### Время жизни игры и технические параметры
+
+```python
+GAME_TTL_SECONDS = 24 * 60 * 60        # через сколько игра считается устаревшей
+CLEANUP_INTERVAL_SECONDS = 10 * 60     # как часто чистить память
+SLOT_EMOJI = "🎰"                      # какой эмодзи-бросок ловим
+JACKPOT_VALUE = 64                     # значение 777 для 🎰
+CALLBACK_PREFIX = "pick"               # технический префикс, лучше не менять
+```
+
+`SLOT_EMOJI`, `JACKPOT_VALUE` и `CALLBACK_PREFIX` лучше не менять без необходимости. `GAME_TTL_SECONDS` можно уменьшить/увеличить: после истечения срока старые кнопки будут давать alert «Игра устарела».
+
+---
+
+## 🖥️ Локальный запуск (по желанию)
+
+Нужен Python 3.10+ (проверено на 3.13). В папке проекта:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+$env:BOT_TOKEN = "1234567890:AAH..."
+python bot.py
+```
+
+Если PowerShell блокирует активацию окружения, выполните один раз для текущего окна:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\.venv\Scripts\Activate.ps1
+```
+
+Проверка health-check локально: откройте `http://localhost:8080/health` (порт по умолчанию 8080, если не задан `PORT`).
+
+> Не запускайте локальную копию с тем же токеном одновременно с Render: два процесса на одном токене конфликтуют (`TelegramConflictError`). Остановите локального бота (`Ctrl+C`), прежде чем тестировать Render, или используйте отдельного тестового бота.
+
+---
+
+## 🛠️ Возможные ошибки и как их исправить
+
+| Ошибка / симптом | Причина | Что делать |
+|---|---|---|
+| Бот молчит в группе, хотя джекпот выпал | Включён Privacy Mode; бот не в группе; бот не видит сообщения | BotFather → `/setprivacy` → выбрать бота → **Disable**. Удалите бота из группы и добавьте заново (или сделайте админом). Проверьте, что бот в группе и не ограничен в отправке сообщений |
+| Бот молчит, но пишет ошибку в логах про `BOT_TOKEN` | Переменная не задана или пустая | Render → **Environment** → добавить `BOT_TOKEN` = токен из BotFather → **Save Changes**. Перезапустите сервис |
+| `TelegramUnauthorizedError: Unauthorized` (401) | Неверный, устаревший или отозванный токен; лишние пробелы/кавычки | BotFather → `/mybots` → ваш бот → **API Token** → скопировать актуальный токен (или **Revoke current token** и получить новый). Обновить `BOT_TOKEN` в Render → Save Changes |
+| `TelegramConflictError: terminated by other getUpdates request` | С одним токеном работают два процесса: локальный бот и Render, либо два сервиса | Остановите лишний процесс (`Ctrl+C` локально) или удалите/остановите дублирующий сервис. Один токен = один запущенный бот |
+| Деплой упал: `Exited with status 1`, `Build failed` | Неверные Build/Start Command, ошибка в коде или настройках призов, неподходящая версия Python | Откройте **Logs** и прочитайте последние строки. Build Command: `pip install -r requirements.txt`, Start Command: `python bot.py`. При необходимости задайте `PYTHON_VERSION=3.12.8`. Проверьте, что сумма в `PRIZE_COUNTS` равна 25 |
+| `No open ports detected` / деплой завис на проверке порта | Запущен не тот тип сервиса или неверная стартовая команда; приложение не слушает `$PORT` | Это должен быть **Web Service** с командой `python bot.py`. Код сам слушает `0.0.0.0:$PORT`; не задавайте `PORT` вручную в Render. Проверьте, что не запущен Background Worker |
+| `Сумма призов в PRIZE_COUNTS должна быть 25, а сейчас ...` | После правки `PRIZE_COUNTS` сумма перестала быть 25 | Исправьте количества призов. Сумма должна равняться 25 (или `GRID_SIZE * GRID_SIZE`, если меняли размер сетки) |
+| UptimeRobot показывает **Down** | Неверный URL, сервис ещё деплоится/спит, опечатка в адресе | Откройте `https://ВАШ-АДРЕС.onrender.com/health` в браузере. Должен быть HTTP 200 и `{"status": "ok", ...}`. В UptimeRobot укажите тот же адрес с `/health`, тип HTTP(s), интервал 5 минут. После холодного старта подождите 30–60 секунд и проверьте снова |
+| Бот перестал отвечать после простоя | Бесплатный Render заснул (нет входящих HTTP-запросов ~15 минут) | Настройте UptimeRobot с интервалом 5 минут на `/health`; проверьте, что монитор в статусе Up. Первый запрос после сна может быть медленным |
+| После нажатия кнопки alert «Игра устарела…» | Бот перезапускался (деплой, рестарт Render, сон) или истёк `GAME_TTL_SECONDS` | Это штатная защита: игры хранятся в памяти. Крутите 🎰 заново. Если нужно сохранять игры после рестарта — потребуется внешняя БД (в этом проекте не используется) |
+| Другой участник не может открыть ячейку | Так и задумано | Он получит alert «Эта игра не твоя…». Открыть ячейку может только автор джекпота |
+| Кнопки не исчезли после выбора / сообщение не изменилось | Сообщение удалили, у бота нет прав на редактирование или Telegram вернул ошибку | Посмотрите **Logs** Render: там будет `Не удалось отредактировать сообщение...`. Выбор при этом уже засчитан. Если проблема повторяется — дайте боту права администратора в группе или проверьте, не удалено ли сообщение |
+| `TelegramBadRequest: message to edit not found` | Сообщение с игрой удалено или чат/группа удалена | Ничего не сломается: бот запишет предупреждение в лог. Попросите победителя написать @Tlmoxa01 для выдачи приза вручную |
+| Бот не реагирует на пересланное сообщение с 🎰 | Так и задумано | Пересланные сообщения и стикеры игнорируются. Крутите 🎰 самостоятельно в группе |
+| Бот не отвечает в личке | Так и задумано | Бот работает только в группах и супергруппах |
+| `ValueError: PORT должен быть числом` | В `PORT` записано не число | На Render удалите свою переменную `PORT` (Render задаёт её сам). Локально задайте числовой порт, например `8080`, или не задавайте вовсе |
+| Токен случайно попал в GitHub / показали посторонним | Утечка токена | BotFather → `/mybots` → бот → **API Token** → **Revoke current token** (или `/revoke`), получить новый токен, обновить `BOT_TOKEN` в Render. Старый токен перестанет работать |
+| Джекпот долго не выпадает | Это случайность: шанс 777 для 🎰 — 1 из 64 | Продолжайте крутить. Для проверки можно временно снизить `JACKPOT_VALUE` на тестовом боте, но **не** делайте так в рабочем боте. После теста верните `64` |
+
+---
+
+## 🔐 Безопасность и особенности
+
+- Токен хранится только в переменной окружения Render. Не публикуйте его в GitHub, скриншотах и чатах.
+- `game token` в `callback_data` случаен, а доступ проверяется по `user_id` автора джекпота и по `chat_id`/`message_id` исходного сообщения. Пересланная копия сообщения с кнопками не сработает.
+- Один игрок может выбить несколько джекпотов — каждая игра независима, в каждой можно открыть одну ячейку.
+- После открытия ячейки клавиатура удаляется, а повторные нажатия (если успели) получают alert «Ты уже открыл(а) свою ячейку».
+- В памяти хранятся только свежие игры: раз в `CLEANUP_INTERVAL_SECONDS` бот удаляет те, что старше `GAME_TTL_SECONDS`.
+- `/health` и `/` — публичные эндпоинты только для проверки статуса, токен и данные игр там не выводятся.
+
+aiogram>=3.20.0,<4.0.0
+aiohttp>=3.10.0,<4.0.0
+aiogram>=3.20.0,<4.0.0
+aiohttp>=3.10.0,<4.0.0
+
+"""
+Telegram-бот «Слот-джекпот» для групп на aiogram 3.
+
+Как играет:
+1. Игрок отправляет в группе эмодзи-бросок 🎰.
+2. Если выпало 777 (value == 64), бот отвечает на сообщение и показывает
+   сетку 5x5 из кнопок-подарков.
+3. Открыть ровно одну ячейку может только автор джекпота.
+4. После выбора бот редактирует сообщение и тегает победителя и выдающего призы.
+
+Запуск: python bot.py
+Переменные окружения: BOT_TOKEN (обязательно), PORT (Render задаёт сам).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import os
+import random
+import secrets
+import sys
+import time
+from contextlib import suppress
+from dataclasses import dataclass, field
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatType, ContentType, ParseMode
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+    User,
+)
+from aiohttp import web
+
+
+# ============================================================================
+#                              НАСТРОЙКИ
+# ============================================================================
+
+# Токен бота берётся из переменной окружения BOT_TOKEN.
+# На Render она задаётся в разделе Environment, локально — в переменных среды.
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+
+# Ник того, кто выдаёт призы (БЕЗ символа @).
+PRIZE_ADMIN_USERNAME = "Tlmoxa01"
+
+# Символ и значение джекпота для эмодзи-броска Telegram.
+# Для 🎰 значение 64 — это 777.
+SLOT_EMOJI = "🎰"
+JACKPOT_VALUE = 64
+
+# Размер сетки и внешний вид закрытых ячеек.
+GRID_SIZE = 5
+CELLS_COUNT = GRID_SIZE * GRID_SIZE
+CELL_BUTTON_TEXT = "🎁"
+
+# Сколько живёт игра в памяти. После этого кнопки считаются устаревшими.
+# Перезапуск бота тоже очищает игры (они хранятся в оперативной памяти).
+GAME_TTL_SECONDS = 24 * 60 * 60          # 24 часа
+CLEANUP_INTERVAL_SECONDS = 10 * 60       # проверка устаревших игр раз в 10 минут
+
+# ---------------------------------------------------------------------------
+# Призы. Чтобы поменять приз, измените emoji/title в PRIZES.
+# Чтобы поменять количество призов, измените числа в PRIZE_COUNTS.
+# Сумма количеств должна быть равна 25 (GRID_SIZE * GRID_SIZE).
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Prize:
+    emoji: str
+    title: str
+
+
+PRIZES: dict[str, Prize] = {
+    "bear": Prize("🧸", "Мишка"),
+    "rose": Prize("🌹", "Роза"),
+    "bouquet": Prize("💐", "Букет"),
+    "nft": Prize("🖼️", "NFT"),
+}
+
+PRIZE_COUNTS: dict[str, int] = {
+    "bear": 19,
+    "rose": 4,
+    "bouquet": 1,
+    "nft": 1,
+}
+
+# ---------------------------------------------------------------------------
+# Тексты сообщений (HTML-разметка).
+# {winner}      — тег победителя (подставляется автоматически)
+# {grid}        — размер сетки (5)
+# {cell}        — номер открытой ячейки (1–25)
+# {prize}       — эмодзи и название приза
+# {admin}       — тег выдающего призы (@Tlmoxa01)
+# ---------------------------------------------------------------------------
+
+JACKPOT_TEXT = (
+    "🎰 <b>ДЖЕКПОТ, ПОЗДРАВЛЯЮ</b> 🎉\n\n"
+    "👤 {winner}, ты выбил <b>777</b>!\n\n"
+    "<blockquote>🎁 Перед тобой сетка <b>{grid}×{grid}</b>. "
+    "Открой <b>одну</b> ячейку — приз уже внутри.</blockquote>\n\n"
+    "<i>Право выбора есть только у победителя.</i>"
+)
+
+RESULT_TEXT = (
+    "🎉 <b>Ячейка открыта!</b>\n\n"
+    "🎰 <b>777</b> выбил(а) {winner}.\n"
+    "🎁 Ячейка №{cell}: <b>{prize}</b>\n\n"
+    "<blockquote>📦 Выдача приза: {admin}</blockquote>"
+)
+
+# Всплывающие предупреждения (alert) при нажатии кнопок.
+ALERT_STALE = (
+    "⌛ Игра устарела: бот перезапускался или время игры вышло. "
+    "Крути 🎰 заново!"
+)
+ALERT_NOT_OWNER = (
+    "⛔ Эта игра не твоя. Открыть ячейку может только тот, "
+    "кто выбил 777."
+)
+ALERT_ALREADY_OPENED = (
+    "✅ Ты уже открыл(а) свою ячейку. Приз выдаст @{admin}."
+)
+ALERT_UNAVAILABLE = (
+    "⌛ Эта кнопка больше не работает. Крути 🎰 заново!"
+)
+ALERT_BAD_BUTTON = "⚠️ Некорректная кнопка. Попробуй ещё раз."
+
+# ---------------------------------------------------------------------------
+# Технические константы (обычно менять не нужно).
+# ---------------------------------------------------------------------------
+
+CALLBACK_PREFIX = "pick"
+
+
+# ============================================================================
+#                         ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ============================================================================
+
+def _validate_settings() -> None:
+    """Ранняя проверка настроек, чтобы ошибка в призах не всплыла в игре."""
+    if not PRIZE_ADMIN_USERNAME.strip():
+        raise ValueError("PRIZE_ADMIN_USERNAME не может быть пустым")
+    unknown = [key for key in PRIZE_COUNTS if key not in PRIZES]
+    if unknown:
+        raise ValueError(f"В PRIZE_COUNTS есть неизвестные призы: {unknown}")
+    total = sum(PRIZE_COUNTS.values())
+    if total != CELLS_COUNT:
+        raise ValueError(
+            f"Сумма призов в PRIZE_COUNTS должна быть {CELLS_COUNT}, "
+            f"а сейчас {total}"
+        )
+
+
+_validate_settings()
+
+# Пул призов: например, 19 раз "bear", 4 раза "rose" и т.д.
+PRIZE_POOL: list[str] = [
+    prize_key
+    for prize_key, count in PRIZE_COUNTS.items()
+    for _ in range(count)
+]
+
+# Активные и завершённые игры: token -> Game.
+# Хранятся в памяти процесса, поэтому после перезапуска бота исчезают.
+games: dict[str, "Game"] = {}
+state_lock = asyncio.Lock()
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Game:
+    token: str
+    chat_id: int
+    message_id: int
+    owner_id: int
+    owner_name: str
+    layout: list[Prize]
+    opened: bool = False
+    created_at: float = field(default_factory=time.time)
+
+
+def escape_html_text(value: str) -> str:
+    """Экранирует &, < и > для текста внутри HTML-тегов Telegram.
+
+    quote=False важен: иначе апостроф превращается в числовую сущность
+    &#x27;, которую Telegram не поддерживает в HTML-разметке.
+    """
+    return html.escape(value, quote=False)
+
+
+def mention_user(user_id: int, display_name: str) -> str:
+    """HTML-тег пользователя, который работает и без @username."""
+    safe_name = escape_html_text(display_name.strip()) or f"Игрок {user_id}"
+    return f'<a href="tg://user?id={user_id}">{safe_name}</a>'
+
+
+ADMIN_MENTION = (
+    f'<a href="https://t.me/{escape_html_text(PRIZE_ADMIN_USERNAME)}">'
+    f'@{escape_html_text(PRIZE_ADMIN_USERNAME)}</a>'
+)
+
+
+def get_display_name(user: User) -> str:
+    name = " ".join(part for part in (user.first_name, user.last_name) if part)
+    return name.strip() or f"Игрок {user.id}"
+
+
+def is_forwarded(message: Message) -> bool:
+    """Пересланные сообщения (в т.ч. пересланные броски/стикеры) игнорируем."""
+    return any(
+        getattr(message, attr, None) is not None
+        for attr in (
+            "forward_origin",
+            "forward_date",
+            "forward_from",
+            "forward_from_chat",
+            "forward_sender_name",
+        )
+    )
+
+
+def generate_token() -> str:
+    """Короткий случайный токен игры для callback_data (лимит — 64 байта)."""
+    while True:
+        token = secrets.token_urlsafe(6)
+        if token not in games:
+            return token
+
+
+def build_keyboard(token: str) -> InlineKeyboardMarkup:
+    """Сетка 5x5: 25 одинаковых закрытых ячеек."""
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=CELL_BUTTON_TEXT,
+                callback_data=f"{CALLBACK_PREFIX}:{token}:{index}",
+            )
+            for index in range(row_start, row_start + GRID_SIZE)
+        ]
+        for row_start in range(0, CELLS_COUNT, GRID_SIZE)
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def parse_callback(data: str | None) -> tuple[str, int] | None:
+    """Разбирает callback_data вида 'pick:<token>:<номер ячейки>'."""
+    if not data:
+        return None
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != CALLBACK_PREFIX:
+        return None
+    token, index_raw = parts[1], parts[2]
+    if not token:
+        return None
+    try:
+        index = int(index_raw)
+    except ValueError:
+        return None
+    if not 0 <= index < CELLS_COUNT:
+        return None
+    return token, index
+
+
+def no_link_preview() -> LinkPreviewOptions:
+    return LinkPreviewOptions(is_disabled=True)
+
+
+# ============================================================================
+#                                  ХЕНДЛЕРЫ
+# ============================================================================
+
+router = Router(name="slot_jackpot")
+
+# Бот работает только в группах и супергруппах. В личке и каналах — молчит.
+router.message.filter(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+
+
+@router.message(F.content_type == ContentType.DICE)
+async def on_dice(message: Message) -> None:
+    """Реагируем только на джекпот 777 в эмодзи 🎰."""
+    # Дополнительная страховка на случай изменения фильтров роутера.
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+
+    # Пересланные сообщения игнорируем.
+    if is_forwarded(message):
+        return
+
+    dice = message.dice
+    if dice is None or dice.emoji != SLOT_EMOJI or dice.value != JACKPOT_VALUE:
+        # Любые другие комбинации (и другие кубики) игнорируются.
+        return
+
+    user = message.from_user
+    if user is None or user.is_bot:
+        return
+
+    owner_name = get_display_name(user)
+
+    # Держим блокировку на время отправки ответа: так игра гарантированно
+    # окажется в словаре раньше, чем кто-либо успеет нажать на кнопку.
+    async with state_lock:
+        token = generate_token()
+
+        layout = [PRIZES[prize_key] for prize_key in PRIZE_POOL]
+        random.shuffle(layout)  # новая раскладка для каждого джекпота
+
+        keyboard = build_keyboard(token)
+        text = JACKPOT_TEXT.format(
+            winner=mention_user(user.id, owner_name),
+            grid=GRID_SIZE,
+        )
+
+        sent = await message.reply(
+            text,
+            reply_markup=keyboard,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=no_link_preview(),
+        )
+
+        games[token] = Game(
+            token=token,
+            chat_id=message.chat.id,
+            message_id=sent.message_id,
+            owner_id=user.id,
+            owner_name=owner_name,
+            layout=layout,
+        )
+
+    logger.info(
+        "Джекпот 777: chat_id=%s, user_id=%s, game_message_id=%s",
+        message.chat.id,
+        user.id,
+        sent.message_id,
+    )
+
+
+@router.callback_query(F.data.startswith(f"{CALLBACK_PREFIX}:"))
+async def on_cell_pick(callback: CallbackQuery, bot: Bot) -> None:
+    """Открытие ячейки: только автором джекпота и только один раз."""
+    parsed = parse_callback(callback.data)
+    if parsed is None:
+        await callback.answer(ALERT_BAD_BUTTON, show_alert=True)
+        return
+
+    token, index = parsed
+    alert: str | None = None
+    result_text: str | None = None
+    prize: Prize | None = None
+    target_chat_id = 0
+    target_message_id = 0
+
+    async with state_lock:
+        game = games.get(token)
+
+        if game is None:
+            # Игры нет в памяти: бот перезапускался или истёк TTL.
+            alert = ALERT_STALE
+        else:
+            callback_message = callback.message
+            is_original_message = (
+                callback_message is not None
+                and callback_message.chat.id == game.chat_id
+                and callback_message.message_id == game.message_id
+            )
+
+            if not is_original_message:
+                # Например, кто-то переслал сообщение с кнопками в другой чат.
+                alert = ALERT_UNAVAILABLE
+            elif callback.from_user.id != game.owner_id:
+                alert = ALERT_NOT_OWNER
+            elif game.opened:
+                alert = ALERT_ALREADY_OPENED.format(admin=PRIZE_ADMIN_USERNAME)
+            else:
+                # Фиксируем выбор сразу, чтобы два быстрых нажатия не открыли
+                # две ячейки (второе получит предупреждение выше).
+                game.opened = True
+                prize = game.layout[index]
+                target_chat_id = game.chat_id
+                target_message_id = game.message_id
+                result_text = RESULT_TEXT.format(
+                    winner=mention_user(game.owner_id, game.owner_name),
+                    cell=index + 1,
+                    prize=f"{prize.emoji} {escape_html_text(prize.title)}",
+                    admin=ADMIN_MENTION,
+                )
+
+    if alert is not None:
+        await callback.answer(alert, show_alert=True)
+        return
+
+    # prize и result_text гарантированно заполнены в ветке успешного выбора.
+    assert prize is not None and result_text is not None
+
+    logger.info(
+        "Ячейка открыта: chat_id=%s, owner_id=%s, cell=%s, prize=%s",
+        target_chat_id,
+        callback.from_user.id,
+        index + 1,
+        prize.title,
+    )
+
+    await callback.answer(
+        f"🎁 Ты открыл(а) ячейку №{index + 1}: {prize.emoji} {prize.title}!"
+    )
+
+    # Редактируем исходное сообщение и убираем клавиатуру.
+    # Пустая inline-клавиатура гарантированно удаляет старые кнопки.
+    try:
+        await bot.edit_message_text(
+            chat_id=target_chat_id,
+            message_id=target_message_id,
+            text=result_text,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=no_link_preview(),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+        )
+    except TelegramAPIError as exc:
+        # Например, сообщение удалили или у бота нет прав на редактирование.
+        logger.warning(
+            "Не удалось отредактировать сообщение chat_id=%s, message_id=%s: %s",
+            target_chat_id,
+            target_message_id,
+            exc,
+        )
+
+
+# ============================================================================
+#                    WEB-СЕРВЕР ДЛЯ HEALTH-CHECK И ОЧИСТКА ИГР
+# ============================================================================
+
+async def health(request: web.Request) -> web.Response:
+    """Эндпоинт для Render Health Check и UptimeRobot."""
+    return web.json_response({"status": "ok", "service": "slot-jackpot-bot"})
+
+
+async def start_health_server(port: int) -> web.AppRunner:
+    """Поднимает мини-сервер на 0.0.0.0:$PORT."""
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+
+    site = web.TCPSite(runner, host="0.0.0.0", port=port)
+    await site.start()
+
+    logger.info("Health-check сервер запущен на 0.0.0.0:%s", port)
+    return runner
+
+
+async def cleanup_games_loop() -> None:
+    """Периодически удаляет старые игры, чтобы память не росла бесконечно."""
+    while True:
+        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
+        cutoff = time.time() - GAME_TTL_SECONDS
+
+        async with state_lock:
+            expired_tokens = [
+                token
+                for token, game in games.items()
+                if game.created_at < cutoff
+            ]
+            for token in expired_tokens:
+                games.pop(token, None)
+
+        if expired_tokens:
+            logger.info("Удалено устаревших игр: %s", len(expired_tokens))
+
+
+# ============================================================================
+#                                  ЗАПУСК
+# ============================================================================
+
+def configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+        stream=sys.stdout,
+        force=True,
+    )
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
+
+async def main() -> None:
+    configure_logging()
+
+    if not BOT_TOKEN:
+        logger.critical(
+            "Не задана переменная окружения BOT_TOKEN. "
+            "Добавьте её в Render → Environment (или в переменные среды локально)."
+        )
+        raise SystemExit(1)
+
+    try:
+        port = int(os.getenv("PORT", "8080"))
+    except ValueError:
+        logger.critical("Переменная PORT должна быть числом")
+        raise SystemExit(1)
+
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = Dispatcher()
+    dp.include_router(router)
+
+    runner: web.AppRunner | None = None
+    cleanup_task: asyncio.Task[None] | None = None
+
+    try:
+        # Сначала поднимаем HTTP-сервер, чтобы Render сразу видел открытый порт.
+        runner = await start_health_server(port)
+
+        cleanup_task = asyncio.create_task(
+            cleanup_games_loop(),
+            name="cleanup-games",
+        )
+
+        # На случай, если раньше был установлен webhook.
+        # Pending updates не сбрасываем: нажатия на старые кнопки после
+        # перезапуска должны получить alert «Игра устарела».
+        await bot.delete_webhook(drop_pending_updates=False)
+
+        logger.info("Бот запущен в режиме long polling")
+        await dp.start_polling(
+            bot,
+            allowed_updates=dp.resolve_used_update_types(),
+            handle_signals=True,
+        )
+    finally:
+        if cleanup_task is not None:
+            cleanup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleanup_task
+        if runner is not None:
+            await runner.cleanup()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+# 🎰 Слот-джекпот — Telegram-бот для групп (aiogram 3)
+
+Бот следит за эмодзи-броском **🎰** в группах. Если выпадает **777** (`value == 64`), бот:
+
+1. отвечает на сообщение победителя: **«ДЖЕКПОТ, ПОЗДРАВЛЯЮ»** и тегает его;
+2. прикрепляет сетку **5×5** из 25 inline-кнопок;
+3. случайно раскладывает призы: **19 🧸 мишек, 4 🌹 розы, 1 💐 букет, 1 🖼️ NFT**;
+4. разрешает открыть **ровно одну** ячейку **только автору джекпота** (остальным — всплывающее предупреждение);
+5. после выбора редактирует сообщение, указывает победителя и тегает его и **@Tlmoxa01** для выдачи приза.
+
+Другие комбинации и другие кубики игнорируются. Пересланные сообщения игнорируются. Бот работает только в группах и супергруппах, в личке молчит.
+
+---
+
+## 📁 Файлы проекта
+
+| Файл | Назначение |
+|---|---|
+| `bot.py` | Весь код бота: хендлеры, игры, health-check сервер |
+| `requirements.txt` | Зависимости: `aiogram` 3.x и `aiohttp` |
+| `README.md` | Эта инструкция |
+
+Токен **не хранится в файлах**. Он берётся из переменной окружения `BOT_TOKEN`.
+
+---
+
+## 🚀 Быстрый план
+
+1. Создать бота в **@BotFather**, сохранить токен и **отключить Privacy Mode**.
+2. Загрузить 3 файла в репозиторий **GitHub**.
+3. Создать **Render → Web Service (Free)** из репозитория, указав команды и `BOT_TOKEN`.
+4. Добавить бота в группу и проверить.
+5. Создать **HTTP-монитор в UptimeRobot** на `/health`, чтобы бесплатный Render не засыпал.
+
+---
+
+## 1. BotFather: создаём бота и отключаем Privacy Mode
+
+1. Откройте Telegram и найдите официального **@BotFather** (синяя галочка).
+2. Нажмите **Start** и отправьте команду:
+   ```
+   /newbot
+   ```
+3. BotFather попросит имя бота (отображается в профиле). Введите, например:
+   ```
+   Слот Джекпот
+   ```
+4. Затем попросит username. Он должен заканчиваться на `bot` и быть свободным, например:
+   ```
+   my_slot_jackpot_bot
+   ```
+   Если имя занято — придумайте другое.
+5. BotFather пришлёт токен вида:
+   ```
+   1234567890:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+   ```
+   **Скопируйте и сохраните его.** Никому не показывайте и не коммитьте в GitHub. Позже он понадобится для Render в переменной `BOT_TOKEN`.
+6. Отключите Privacy Mode, иначе бот не будет видеть броски кубика в группах:
+   - отправьте `/setprivacy`;
+   - выберите своего бота в списке;
+   - нажмите **Disable**.
+   - BotFather должен ответить: `Privacy mode is disabled for ...`.
+7. Проверьте, что бота вообще можно добавлять в группы (обычно включено по умолчанию):
+   - отправьте `/setjoingroups`;
+   - выберите бота;
+   - если написано `Disabled`, нажмите **Enable**.
+8. **Важно:** если бот уже был в группе до отключения Privacy Mode, удалите его из группы и добавьте заново — иначе настройка может не примениться к старому членству. Как альтернатива: сделать бота администратором группы (администраторы видят все сообщения даже при включённом Privacy Mode).
+9. Добавьте бота в нужную группу:
+   - откройте группу → название группы сверху → **Участники** (Members) → **Добавить участника** → найдите username бота → добавьте.
+   - Для супергрупп путь такой же: название группы → **Участники** → **Добавить**.
+10. Если группа с ограничениями: убедитесь, что боту не запрещено отправлять сообщения (и при необходимости — редактировать свои сообщения). Обычно в обычной группе ничего дополнительно выдавать не нужно.
+
+> Бот не будет отвечать в личных сообщениях — это сделано намеренно, он работает только в группах.
+
+---
+
+## 2. GitHub: загружаем файлы
+
+Нужны только `bot.py`, `requirements.txt`, `README.md`.
+
+### Вариант А — через сайт GitHub (проще, без git)
+
+1. Войдите на [github.com](https://github.com).
+2. Нажмите **+** справа сверху → **New repository**.
+3. Заполните:
+   - **Repository name**: `slot-jackpot-bot` (можно любое);
+   - **Public** или **Private** — оба подойдут для Render;
+   - **Add a README file**, **Add .gitignore**, **Choose a license** — **не отмечайте** (иначе при загрузке своих файлов будет конфликт).
+4. Нажмите **Create repository**.
+5. На странице пустого репозитория нажмите ссылку **uploading an existing file**.
+6. Перетащите в окно три файла: `bot.py`, `requirements.txt`, `README.md`.
+7. Внизу поле **Commit changes**: напишите, например, `Initial commit`, нажмите **Commit changes**.
+8. Убедитесь, что все три файла лежат **в корне репозитория**, а не во вложенной папке.
+
+### Вариант Б — через git из папки проекта
+
+Откройте терминал (PowerShell или cmd) в папке с `bot.py`, `requirements.txt`, `README.md`:
+
+```powershell
+git init
+git add bot.py requirements.txt README.md
+git commit -m "Initial commit: slot jackpot Telegram bot"
+git branch -M main
+git remote add origin https://github.com/ВАШ_ЛОГИН/slot-jackpot-bot.git
+git push -u origin main
+```
+
+Замените `ВАШ_ЛОГИН` и имя репозитория на свои. При первом push GitHub попросит войти (откроется браузер или Git Credential Manager). Если git ещё не настроен, предварительно выполните:
+
+```powershell
+git config --global user.name "Ваше Имя"
+git config --global user.email "ваш_email@example.com"
+```
+
+Если репозиторий уже был создан с README, используйте `git pull --rebase origin main` перед push или загрузите файлы через сайт.
+
+> ❗ Никогда не кладите токен в файлы репозитория (`.env`, `config.py` и т.п.). Токен задаётся только в Render → Environment.
+
+---
+
+## 3. Render: деплой Web Service (бесплатный)
+
+1. Зайдите на [render.com](https://render.com) и войдите через **GitHub** (Sign in with GitHub).
+2. На главной странице нажмите **+ New** → **Web Service**.
+   - Нужен именно **Web Service**, не Static Site, не Background Worker, не Blueprint.
+3. Подключите GitHub:
+   - нажмите **Connect GitHub** / **Configure account**;
+   - разрешите Render доступ к нужному репозиторию (All repositories или Only select repositories → выберите `slot-jackpot-bot`);
+   - нажмите **Install / Save** и вернитесь в Render;
+   - напротив репозитория нажмите **Connect**.
+4. Заполните настройки сервиса:
+
+| Поле Render | Что указать |
+|---|---|
+| **Name** | `slot-jackpot-bot` (любое уникальное, из него получится URL) |
+| **Region** | ближайший регион, например `Frankfurt (EU Central)` |
+| **Branch** | `main` |
+| **Root Directory** | оставить пустым |
+| **Runtime / Language** | `Python 3` |
+| **Build Command** | `pip install -r requirements.txt` |
+| **Start Command** | `python bot.py` |
+| **Instance Type** | `Free` |
+
+5. В разделе **Environment Variables** нажмите **Add Environment Variable** и добавьте:
+
+| Key | Value |
+|---|---|
+| `BOT_TOKEN` | токен из BotFather, например `1234567890:AAH...` |
+
+   Необязательно (если хотите зафиксировать версию Python):
+
+| Key | Value |
+|---|---|
+| `PYTHON_VERSION` | `3.12.8` |
+
+   Переменную `PORT` вручную добавлять **не нужно** — Render сам выдаёт её приложению, а `bot.py` её читает.
+
+6. Откройте **Advanced** (или прокрутите ниже) и в поле **Health Check Path** укажите:
+   ```
+   /health
+   ```
+   Это необязательно, но полезно: Render будет проверять, что мини-сервер отвечает.
+7. Убедитесь, что **Auto-Deploy** включён (Yes), чтобы изменения из GitHub применялись автоматически.
+8. Нажмите **Deploy Web Service** (или **Create Web Service**).
+9. Дождитесь окончания сборки. В логах (**Logs**) должны появиться строки примерно такого вида:
+   ```
+   Health-check сервер запущен на 0.0.0.0:10000
+   Бот запущен в режиме long polling
+   ```
+   Статус сервиса должен стать **Live**.
+10. Скопируйте публичный адрес сервиса — он показан вверху страницы, например:
+    ```
+    https://slot-jackpot-bot-xxxx.onrender.com
+    ```
+11. Проверьте health-check: откройте в браузере
+    ```
+    https://slot-jackpot-bot-xxxx.onrender.com/health
+    ```
+    Должен открыться ответ:
+    ```json
+    {"status": "ok", "service": "slot-jackpot-bot"}
+    ```
+    Если Render ещё «просыпается» после простоя, первый запрос может занять 30–60 секунд.
+
+### Проверка работы бота
+
+1. В группе (куда добавлен бот) отправьте эмодзи-бросок **🎰** (через панель эмодзи/стикеров; не обычный текст «🎰»).
+2. Другие комбинации бот не комментирует. Джекпот выпадает примерно в 1 случае из 64 — это не ошибка, просто крутите ещё.
+3. Когда выпадет 777, бот ответит на сообщение, тегнет вас и покажет сетку из 25 кнопок `🎁`.
+4. Нажмите **любую одну** кнопку:
+   - сообщение изменится: появится текст с победителем, призом и тегом `@Tlmoxa01`;
+   - кнопки исчезнут.
+5. Если кнопку нажмёт другой участник — он получит всплывающее предупреждение, а сообщение не изменится.
+6. Если перезапустить сервис (Render → **Manual Deploy** → **Restart service**) и нажать кнопку в старой игре, бот покажет alert «Игра устарела…».
+
+### Обновление кода и переменных
+
+- **Код:** изменили `bot.py` → закоммитили и сделали `git push` (или отредактировали файл прямо на GitHub → **Commit changes**) → Render сам пересоберёт сервис.
+- **Токен/переменные:** Render → ваш сервис → **Environment** → изменить значение → **Save Changes**. Сервис перезапустится.
+- **Ручной деплой/рестарт:** кнопка **Manual Deploy** → **Deploy latest commit** или **Restart service**.
+
+---
+
+## 4. UptimeRobot: не даём бесплатному Render засыпать
+
+Бесплатный Render-сервис засыпает примерно после 15 минут без входящих HTTP-запросов. Long polling aiogram входящим HTTP не считается, поэтому нужен внешний пинг.
+
+1. Зайдите на [uptimerobot.com](https://uptimerobot.com) и зарегистрируйтесь (есть бесплатный план) или войдите.
+2. В панели нажмите **+ Add New Monitor** (в некоторых версиях — **Create Monitor**).
+3. Заполните:
+   - **Monitor Type**: `HTTP(s)`;
+   - **Friendly Name**: `Slot Jackpot Bot`;
+   - **URL (or IP)**: `https://slot-jackpot-bot-xxxx.onrender.com/health`
+     (ваш адрес Render из шага 3.10, обязательно с `/health`);
+   - **Monitoring Interval**: `5 minutes` (на бесплатном плане обычно минимум 5 минут);
+   - **Alert Contacts To Notify**: отметьте свой email (можно добавить Telegram-контакт в настройках UptimeRobot).
+4. Нажмите **Create Monitor** / **Save**.
+5. Через несколько минут статус монитора должен стать **Up** (зелёный). UptimeRobot будет пинговать `/health` каждые 5 минут, и Render не будет уходить в сон из-за простоя.
+6. Проверить пинг вручную можно кнопкой **Test** / **Test Notification** у монитора либо просто открыв `/health` в браузере.
+
+Важно:
+
+- UptimeRobot должен пинговать **публичный HTTPS-адрес Render**, а не `localhost`.
+- Если UptimeRobot показывает **Down**, сначала откройте URL в браузере и проверьте **Logs** в Render.
+- Даже с UptimeRobot Render может периодически перезапускаться (обновления, сбои, лимиты). Игры хранятся в памяти, поэтому после перезапуска старые кнопки дают alert «Игра устарела» — это штатное поведение.
+- На бесплатном Render обычно даётся 750 часов инстанса в месяц; одного сервиса 24/7 это хватает. Не запускайте несколько бесплатных сервисов на одном аккаунте без запаса по часам.
+
+---
+
+## ⚙️ Что можно менять в коде
+
+Все основные настройки — в начале `bot.py`, в блоке **«НАСТРОЙКИ»**. После правок: `git add bot.py && git commit -m "..." && git push` (или правка на GitHub), Render задеплоит автоматически.
+
+### Ник выдающего призы
+
+```python
+PRIZE_ADMIN_USERNAME = "Tlmoxa01"
+```
+
+Указывается **без `@`**. Он автоматически подставляется:
+
+- в итоговое сообщение как тег `@Tlmoxa01` (ссылка `https://t.me/Tlmoxa01`);
+- в предупреждение «Приз выдаст @Tlmoxa01».
+
+### Призы и их количество
+
+```python
+PRIZES = {
+    "bear": Prize("🧸", "Мишка"),
+    "rose": Prize("🌹", "Роза"),
+    "bouquet": Prize("💐", "Букет"),
+    "nft": Prize("🖼️", "NFT"),
+}
+
+PRIZE_COUNTS = {
+    "bear": 19,
+    "rose": 4,
+    "bouquet": 1,
+    "nft": 1,
+}
+```
+
+- `PRIZES`: ключ → эмодзи и название приза. Можно менять эмодзи и подписи, добавлять новые ключи.
+- `PRIZE_COUNTS`: сколько копий каждого приза лежит в сетке. **Сумма должна быть ровно 25.** Если сумма другая, бот не запустится и напишет в логах ошибку `Сумма призов в PRIZE_COUNTS должна быть 25`.
+- Если меняете/добавляете ключ, он должен быть и в `PRIZES`, и в `PRIZE_COUNTS`.
+- Колода перемешивается заново для каждого джекпота.
+
+### Размер сетки и вид кнопок
+
+```python
+GRID_SIZE = 5
+CELL_BUTTON_TEXT = "🎁"
+```
+
+По умолчанию 5×5. Если меняете `GRID_SIZE`, сумма в `PRIZE_COUNTS` должна равняться `GRID_SIZE * GRID_SIZE`, а количество призов — помещаться в сетку.
+
+### Тексты сообщений
+
+```python
+JACKPOT_TEXT = ...
+RESULT_TEXT = ...
+```
+
+Доступные подстановки:
+
+| Подстановка | Что означает |
+|---|---|
+| `{winner}` | HTML-тег победителя (`<a href="tg://user?id=...">Имя</a>`) |
+| `{grid}` | размер сетки (5) |
+| `{cell}` | номер открытой ячейки (1–25) |
+| `{prize}` | эмодзи и название выпавшего приза |
+| `{admin}` | HTML-тег выдающего призы (`@Tlmoxa01`) |
+
+Можно использовать HTML-теги Telegram: `<b>жирный</b>`, `<i>курсив</i>`, `<u>подчёркнутый</u>`, `<blockquote>цитата</blockquote>`, `<code>код</code>`, `<a href="...">ссылка</a>`. Не удаляйте `{winner}` и `{admin}`, если хотите, чтобы бот тегал людей. Если добавляете фигурные скобки как обычный текст, удваивайте их: `{{` и `}}`.
+
+### Всплывающие предупреждения (alerts)
+
+```python
+ALERT_STALE = "⌛ Игра устарела: ..."
+ALERT_NOT_OWNER = "⛔ Эта игра не твоя. ..."
+ALERT_ALREADY_OPENED = "✅ Ты уже открыл(а) свою ячейку. Приз выдаст @{admin}."
+ALERT_UNAVAILABLE = "⌛ Эта кнопка больше не работает. ..."
+ALERT_BAD_BUTTON = "⚠️ Некорректная кнопка. ..."
+```
+
+В `ALERT_ALREADY_OPENED` подстановка `{admin}` автоматически заменяется на ник из `PRIZE_ADMIN_USERNAME` (без `@`). В остальных текстах можно писать что угодно.
+
+### Время жизни игры и технические параметры
+
+```python
+GAME_TTL_SECONDS = 24 * 60 * 60        # через сколько игра считается устаревшей
+CLEANUP_INTERVAL_SECONDS = 10 * 60     # как часто чистить память
+SLOT_EMOJI = "🎰"                      # какой эмодзи-бросок ловим
+JACKPOT_VALUE = 64                     # значение 777 для 🎰
+CALLBACK_PREFIX = "pick"               # технический префикс, лучше не менять
+```
+
+`SLOT_EMOJI`, `JACKPOT_VALUE` и `CALLBACK_PREFIX` лучше не менять без необходимости. `GAME_TTL_SECONDS` можно уменьшить/увеличить: после истечения срока старые кнопки будут давать alert «Игра устарела».
+
+---
+
+## 🖥️ Локальный запуск (по желанию)
+
+Нужен Python 3.10+ (проверено на 3.13). В папке проекта:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+$env:BOT_TOKEN = "1234567890:AAH..."
+python bot.py
+```
+
+Если PowerShell блокирует активацию окружения, выполните один раз для текущего окна:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\.venv\Scripts\Activate.ps1
+```
+
+Проверка health-check локально: откройте `http://localhost:8080/health` (порт по умолчанию 8080, если не задан `PORT`).
+
+> Не запускайте локальную копию с тем же токеном одновременно с Render: два процесса на одном токене конфликтуют (`TelegramConflictError`). Остановите локального бота (`Ctrl+C`), прежде чем тестировать Render, или используйте отдельного тестового бота.
+
+---
+
+## 🛠️ Возможные ошибки и как их исправить
+
+| Ошибка / симптом | Причина | Что делать |
+|---|---|---|
+| Бот молчит в группе, хотя джекпот выпал | Включён Privacy Mode; бот не в группе; бот не видит сообщения | BotFather → `/setprivacy` → выбрать бота → **Disable**. Удалите бота из группы и добавьте заново (или сделайте админом). Проверьте, что бот в группе и не ограничен в отправке сообщений |
+| Бот молчит, но пишет ошибку в логах про `BOT_TOKEN` | Переменная не задана или пустая | Render → **Environment** → добавить `BOT_TOKEN` = токен из BotFather → **Save Changes**. Перезапустите сервис |
+| `TelegramUnauthorizedError: Unauthorized` (401) | Неверный, устаревший или отозванный токен; лишние пробелы/кавычки | BotFather → `/mybots` → ваш бот → **API Token** → скопировать актуальный токен (или **Revoke current token** и получить новый). Обновить `BOT_TOKEN` в Render → Save Changes |
+| `TelegramConflictError: terminated by other getUpdates request` | С одним токеном работают два процесса: локальный бот и Render, либо два сервиса | Остановите лишний процесс (`Ctrl+C` локально) или удалите/остановите дублирующий сервис. Один токен = один запущенный бот |
+| Деплой упал: `Exited with status 1`, `Build failed` | Неверные Build/Start Command, ошибка в коде или настройках призов, неподходящая версия Python | Откройте **Logs** и прочитайте последние строки. Build Command: `pip install -r requirements.txt`, Start Command: `python bot.py`. При необходимости задайте `PYTHON_VERSION=3.12.8`. Проверьте, что сумма в `PRIZE_COUNTS` равна 25 |
+| `No open ports detected` / деплой завис на проверке порта | Запущен не тот тип сервиса или неверная стартовая команда; приложение не слушает `$PORT` | Это должен быть **Web Service** с командой `python bot.py`. Код сам слушает `0.0.0.0:$PORT`; не задавайте `PORT` вручную в Render. Проверьте, что не запущен Background Worker |
+| `Сумма призов в PRIZE_COUNTS должна быть 25, а сейчас ...` | После правки `PRIZE_COUNTS` сумма перестала быть 25 | Исправьте количества призов. Сумма должна равняться 25 (или `GRID_SIZE * GRID_SIZE`, если меняли размер сетки) |
+| UptimeRobot показывает **Down** | Неверный URL, сервис ещё деплоится/спит, опечатка в адресе | Откройте `https://ВАШ-АДРЕС.onrender.com/health` в браузере. Должен быть HTTP 200 и `{"status": "ok", ...}`. В UptimeRobot укажите тот же адрес с `/health`, тип HTTP(s), интервал 5 минут. После холодного старта подождите 30–60 секунд и проверьте снова |
+| Бот перестал отвечать после простоя | Бесплатный Render заснул (нет входящих HTTP-запросов ~15 минут) | Настройте UptimeRobot с интервалом 5 минут на `/health`; проверьте, что монитор в статусе Up. Первый запрос после сна может быть медленным |
+| После нажатия кнопки alert «Игра устарела…» | Бот перезапускался (деплой, рестарт Render, сон) или истёк `GAME_TTL_SECONDS` | Это штатная защита: игры хранятся в памяти. Крутите 🎰 заново. Если нужно сохранять игры после рестарта — потребуется внешняя БД (в этом проекте не используется) |
+| Другой участник не может открыть ячейку | Так и задумано | Он получит alert «Эта игра не твоя…». Открыть ячейку может только автор джекпота |
+| Кнопки не исчезли после выбора / сообщение не изменилось | Сообщение удалили, у бота нет прав на редактирование или Telegram вернул ошибку | Посмотрите **Logs** Render: там будет `Не удалось отредактировать сообщение...`. Выбор при этом уже засчитан. Если проблема повторяется — дайте боту права администратора в группе или проверьте, не удалено ли сообщение |
+| `TelegramBadRequest: message to edit not found` | Сообщение с игрой удалено или чат/группа удалена | Ничего не сломается: бот запишет предупреждение в лог. Попросите победителя написать @Tlmoxa01 для выдачи приза вручную |
+| Бот не реагирует на пересланное сообщение с 🎰 | Так и задумано | Пересланные сообщения и стикеры игнорируются. Крутите 🎰 самостоятельно в группе |
+| Бот не отвечает в личке | Так и задумано | Бот работает только в группах и супергруппах |
+| `ValueError: PORT должен быть числом` | В `PORT` записано не число | На Render удалите свою переменную `PORT` (Render задаёт её сам). Локально задайте числовой порт, например `8080`, или не задавайте вовсе |
+| Токен случайно попал в GitHub / показали посторонним | Утечка токена | BotFather → `/mybots` → бот → **API Token** → **Revoke current token** (или `/revoke`), получить новый токен, обновить `BOT_TOKEN` в Render. Старый токен перестанет работать |
+| Джекпот долго не выпадает | Это случайность: шанс 777 для 🎰 — 1 из 64 | Продолжайте крутить. Для проверки можно временно снизить `JACKPOT_VALUE` на тестовом боте, но **не** делайте так в рабочем боте. После теста верните `64` |
+
+---
+
+## 🔐 Безопасность и особенности
+
+- Токен хранится только в переменной окружения Render. Не публикуйте его в GitHub, скриншотах и чатах.
+- `game token` в `callback_data` случаен, а доступ проверяется по `user_id` автора джекпота и по `chat_id`/`message_id` исходного сообщения. Пересланная копия сообщения с кнопками не сработает.
+- Один игрок может выбить несколько джекпотов — каждая игра независима, в каждой можно открыть одну ячейку.
+- После открытия ячейки клавиатура удаляется, а повторные нажатия (если успели) получают alert «Ты уже открыл(а) свою ячейку».
+- В памяти хранятся только свежие игры: раз в `CLEANUP_INTERVAL_SECONDS` бот удаляет те, что старше `GAME_TTL_SECONDS`.
+- `/health` и `/` — публичные эндпоинты только для проверки статуса, токен и данные игр там не выводятся.
